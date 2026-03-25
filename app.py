@@ -88,7 +88,7 @@ FIREBASE_API_KEY = os.environ.get('FIREBASE_API_KEY', '')
 FIREBASE_AUTH_DOMAIN = os.environ.get('FIREBASE_AUTH_DOMAIN', '')
 FIREBASE_PROJECT_ID = os.environ.get('FIREBASE_PROJECT_ID', '')
 ADMIN_EMAIL = os.environ.get('ADMIN_EMAIL', 'minihizmet@gmail.com')
-ADMIN_PASSWORD = os.environ.get('ADMIN_PASSWORD', 'mini-ai')
+ADMIN_PASSWORD = os.environ.get('ADMIN_PASSWORD', 'ahmet-mini-2304')
 
 # === SMTP EMAIL AYARLARI (PIN gonderimi icin) ===
 SMTP_HOST = os.environ.get('SMTP_HOST', 'smtp.gmail.com')
@@ -190,27 +190,21 @@ os.makedirs(EXPORT_FOLDER, exist_ok=True)
 def validate_startup_config():
     """Baslangicta eksik API keylerini kontrol et ve uyar"""
     warnings = []
-    critical_keys = {
-        'GROQ_API_KEY': API_KEY,
-        'FLASK_SECRET_KEY': os.environ.get('FLASK_SECRET_KEY', ''),
-    }
+    # Critical keys are informational only - missing keys should NOT disable PIN or other features
     optional_keys = {
+        'GROQ_API_KEY': API_KEY,
         'GEMINI_API_KEY': GEMINI_API_KEY,
         'SERPAPI_KEY': SERPAPI_KEY,
         'GOOGLE_OAUTH_CLIENT_ID': GOOGLE_OAUTH_CLIENT_ID,
         'FIREBASE_API_KEY': FIREBASE_API_KEY,
         'POLLINATIONS_API_KEY': POLLINATIONS_API_KEY,
     }
-    for name, val in critical_keys.items():
-        if not val:
-            warnings.append(f"  [KRITIK] {name} tanimli degil! Bu ozellik calismayacak.")
-            logger.warning(f"KRITIK: {name} eksik - .env dosyasini kontrol edin")
     for name, val in optional_keys.items():
         if not val:
             warnings.append(f"  [UYARI]  {name} tanimli degil. Ilgili ozellikler devre disi.")
     if not os.environ.get('FLASK_SECRET_KEY'):
         warnings.append("  [UYARI]  FLASK_SECRET_KEY tanimli degil - her restart'ta session'lar sifirlanir!")
-    if ADMIN_PASSWORD == 'mini-ai':
+    if ADMIN_PASSWORD in ('mini-ai', 'ahmet-mini-2304') and os.environ.get('ADMIN_PASSWORD', '') == '':
         warnings.append("  [UYARI]  Admin sifresi varsayilan! .env'de ADMIN_PASSWORD degistirin.")
     return warnings
 
@@ -231,11 +225,11 @@ POMODORO_LONG_BREAK_MINS = 15
 ADMIN_SECRET_KEY = secrets.token_hex(32)
 ADMIN_TOKEN_EXPIRY = 3600
 RATE_LIMIT_WINDOW = 60
-RATE_LIMIT_MAX = 60
+RATE_LIMIT_MAX = 120
 LOGIN_ATTEMPT_LIMIT = 5
 LOGIN_LOCKOUT_MINUTES = 15
-DDOS_THRESHOLD = 200
-SUSPICIOUS_THRESHOLD = 10
+DDOS_THRESHOLD = 500
+SUSPICIOUS_THRESHOLD = 25
 TOTP_SECRET = secrets.token_hex(20)
 ALLOWED_ADMIN_IPS = []
 SAFE_IPS = {'127.0.0.1', '::1', 'localhost', '0.0.0.0'}
@@ -480,9 +474,12 @@ def security_middleware():
     # Localhost/loopback bypass for development
     if ip in SAFE_IPS:
         return None
+    # Allow health check and static resources without security checks
+    if request.path in ('/api/health', '/api/config', '/favicon.ico'):
+        return None
     if is_ip_blocked(ip):
         log_security('BLOCKED_ACCESS', f'Engelli IP erisim denemesi: {ip}', ip)
-        abort(403)
+        return jsonify({"e": "Erisim engellendi. Yoneticinize basvurun."}), 403
     if not check_rate_limit(ip):
         return jsonify({"e": "Cok fazla istek! Lutfen yavaslayin."}), 429
     if not check_ddos(ip):
@@ -490,7 +487,6 @@ def security_middleware():
         return jsonify({"e": "Guvenlik ihlali tespit edildi."}), 403
     if detect_bot(request):
         increase_suspicious_score(ip, 1)
-        log_security('BOT_DETECTED', f'Bot tespit edildi: {ip}', ip)
 
 # ============================================================
 # 8. INPUT SANITIZATION SISTEMI
@@ -673,14 +669,17 @@ def check_honeypot(data):
 # ============================================================
 # 14. BOT TESPIT SISTEMI
 # ============================================================
-BOT_USER_AGENTS = ['bot','crawler','spider','scraper','curl','wget','python-requests','httpclient','libwww','mechanize']
+BOT_USER_AGENTS = ['crawler','spider','scraper','libwww','mechanize']
 
 def detect_bot(req):
+    """Bot tespiti - sadece bilinen zararli botlar engellenir, normal istemciler gecebilir"""
     ua = (req.headers.get('User-Agent', '') or '').lower()
+    # Only block clearly malicious bot signatures, not legitimate tools
     for bot_sig in BOT_USER_AGENTS:
         if bot_sig in ua:
             return True
-    if not ua or len(ua) < 10:
+    # Very short or empty user agents are suspicious but not blocked outright
+    if not ua or len(ua) < 5:
         return True
     return req.remote_addr in _bot_signatures
 
@@ -1417,23 +1416,44 @@ KESİN KURALLAR - ASLA İHLAL ETME:
     return f"⚠️ Şu an bağlantı sorunu var ({last_error}). Lütfen birkaç saniye sonra tekrar deneyin! 🔄", 0
 
 def translate_en(text):
-    """Turkce metni Ingilizceye cevir - gorsel olusturma icin"""
-    if not API_KEY:
+    """Turkce metni Ingilizceye cevir - gorsel olusturma icin.
+    Uses DeepSeek V3.2 via Pollinations text API as primary, Groq as fallback."""
+    if not text or not text.strip():
         return text
+
+    # Method 1: DeepSeek V3.2 via Pollinations text API (primary)
     try:
-        r = requests.post("https://api.groq.com/openai/v1/chat/completions",
-            headers={"Authorization":f"Bearer {API_KEY}"},
-            json={"model":"llama-3.3-70b-versatile",
-                  "messages":[{"role":"user","content":f"Translate to English for image generation (detailed): {text}"}],
-                  "max_tokens":200,"temperature":0.7}, timeout=15)
-        r.raise_for_status()
-        return r.json()['choices'][0]['message']['content'].strip()
-    except requests.exceptions.Timeout:
-        logger.warning("Ceviri zaman asimi - orijinal metin kullaniliyor")
-        return text
+        safe_prompt = urllib.parse.quote(
+            f"Translate the following text to English for image generation. Only return the English translation, nothing else: {text}",
+            safe=''
+        )
+        system_prompt = urllib.parse.quote("You are a translator. Only output the English translation.", safe='')
+        url = f"{POLLINATIONS_TXT_URL}{safe_prompt}?model=deepseek-r1&system={system_prompt}"
+        r = requests.get(url, timeout=20)
+        if r.status_code == 200 and r.text.strip():
+            translated = r.text.strip()
+            # Remove any thinking tags that DeepSeek might include
+            if '<think>' in translated:
+                translated = translated.split('</think>')[-1].strip()
+            if translated and len(translated) > 2:
+                return translated
     except Exception as e:
-        logger.debug(f"Ceviri hatasi: {e}")
-        return text
+        logger.debug(f"DeepSeek ceviri hatasi: {e}")
+
+    # Method 2: Groq API fallback
+    if API_KEY:
+        try:
+            r = requests.post("https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization":f"Bearer {API_KEY}"},
+                json={"model":"llama-3.3-70b-versatile",
+                      "messages":[{"role":"user","content":f"Translate to English for image generation (detailed): {text}"}],
+                      "max_tokens":200,"temperature":0.7}, timeout=15)
+            r.raise_for_status()
+            return r.json()['choices'][0]['message']['content'].strip()
+        except Exception as e:
+            logger.debug(f"Groq ceviri hatasi: {e}")
+
+    return text
 
 def gen_img(p):
     eng = translate_en(p)
@@ -4661,7 +4681,7 @@ def health_check():
     except Exception:
         status["database"] = "error"
         status["status"] = "degraded"
-    # API key kontrolleri
+    # Service availability (keys hidden - only show boolean status)
     status["services"] = {
         "groq_ai": bool(API_KEY),
         "gemini_ai": bool(GEMINI_API_KEY),
@@ -4669,11 +4689,9 @@ def health_check():
         "serpapi": bool(SERPAPI_KEY),
         "pollinations": bool(POLLINATIONS_API_KEY),
     }
-    # Bellek kullanimi
+    # Memory stats (no sensitive data)
     status["memory"] = {
         "active_sessions": len(_active_sessions),
-        "blocked_ips": len(_blocked_ips),
-        "rate_limits_tracked": len(_rate_limits),
     }
     return jsonify(status)
 
@@ -4705,12 +4723,15 @@ def internal_error(error):
 # === FRONTEND CONFIG ENDPOINT ===
 @app.route('/api/config')
 def get_frontend_config():
-    """Frontend icin guvenli konfigurasyon - sadece gerekli public keyler"""
+    """Frontend icin guvenli konfigurasyon - sadece gerekli public keyler, hassas veriler gizlenir"""
     return jsonify({
-        "google_client_id": GOOGLE_OAUTH_CLIENT_ID,
-        "firebase_api_key": FIREBASE_API_KEY,
+        "google_client_id": GOOGLE_OAUTH_CLIENT_ID[:8] + '...' if GOOGLE_OAUTH_CLIENT_ID else '',
+        "firebase_config_available": bool(FIREBASE_API_KEY),
         "firebase_auth_domain": FIREBASE_AUTH_DOMAIN,
-        "firebase_project_id": FIREBASE_PROJECT_ID
+        "firebase_project_id": FIREBASE_PROJECT_ID,
+        "pollinations_available": bool(POLLINATIONS_API_KEY),
+        "image_limit_per_user": 7,
+        "image_limit_reset_days": 2
     })
 
 # === API ROUTES ===
@@ -4989,6 +5010,22 @@ def login():
     record_login_attempt(ip, e, True)
     log_security('USER_LOGIN', f'Basarili giris: {e}', ip, e)
 
+    # Check if 2FA/PIN verification is required
+    require_2fa = d.get('require_2fa', False)
+    skip_2fa = d.get('skip_2fa', False)
+
+    if require_2fa and not skip_2fa:
+        # Send PIN for 2FA verification before completing login
+        c.close()
+        pin_result = _send_pin_for_email(e)
+        pin_info = {}
+        if pin_result.get('sent'):
+            pin_info['pin_sent'] = True
+        elif pin_result.get('dev_pin'):
+            pin_info['dev_pin'] = pin_result['dev_pin']
+        return jsonify({"s":"ok","requires_pin":True,"email":e,"name":u[0], **pin_info,
+                        "m":"PIN kodu gonderildi. Dogrulama gerekli."})
+
     convs = c.execute("SELECT id,title,created,last_message,message_count FROM conversations WHERE email=? AND is_archived=0 ORDER BY last_message DESC LIMIT 50",
                      (e,)).fetchall()
     c.execute("UPDATE users SET last_login=?,login_count=login_count+1 WHERE email=?", (datetime.now().isoformat(),e))
@@ -4998,20 +5035,25 @@ def login():
 
     return jsonify({"s":"ok","name":u[0],"email":u[1],"role":u[2],"avatar":u[3],"voice":u[4],"theme":u[5],
                     "personality":u[6],"show_tutorial":bool(u[7]),"session_id":session_id,
-                    "conversations":[{"id":c[0],"title":c[1],"created":c[2],"last":c[3],"count":c[4]} for c in convs]})
+                    "conversations":[{"id":cv[0],"title":cv[1],"created":cv[2],"last":cv[3],"count":cv[4]} for cv in convs]})
 
 @app.route('/api/register', methods=['POST'])
 def register():
     d = request.json or {}
     if check_honeypot(d):
         return jsonify({"s":"err","m":"Guvenlik ihlali!"}), 403
-    n, e, p, r = d.get('n','').strip(), d.get('e','').lower().strip(), d.get('p',''), d.get('r','student')
+    n, e, p = d.get('n','').strip(), d.get('e','').lower().strip(), d.get('p','')
+    # Security: Always force role to 'student' - users cannot self-promote to admin/teacher
+    r = 'student'
     n = sanitize_input(n)
     if not n or not e or not p: return jsonify({"s":"err","m":"Eksik bilgi!"}), 400
+    e_valid = sanitize_email(e)
+    if not e_valid:
+        return jsonify({"s":"err","m":"Gecersiz email adresi!"}), 400
+    e = e_valid
     pw_valid, pw_msg = validate_password_strength(p)
     if not pw_valid:
         return jsonify({"s":"err","m":pw_msg}), 400
-    if r not in ('student', 'teacher'): r = 'student'
 
     c = sqlite3.connect(DB)
     if c.execute("SELECT 1 FROM users WHERE email=?", (e,)).fetchone():
@@ -5022,7 +5064,16 @@ def register():
     c.execute("INSERT INTO credits(email) VALUES(?)", (e,))
     c.commit(); c.close()
     log_security('USER_REGISTER', f'Yeni kayit: {e}', request.remote_addr, e)
-    return jsonify({"s":"ok","m":"Kayit basarili!"})
+
+    # Send activation PIN after registration
+    pin_result = _send_pin_for_email(e)
+    pin_msg = ""
+    if pin_result.get('sent'):
+        pin_msg = " Aktivasyon PIN kodu email adresinize gonderildi."
+    elif pin_result.get('dev_pin'):
+        pin_msg = f" (DEV MODE PIN: {pin_result['dev_pin']})"
+
+    return jsonify({"s":"ok","m":f"Kayit basarili!{pin_msg}","requires_pin":True})
 
 @app.route('/api/guest', methods=['POST'])
 def guest():
@@ -5132,16 +5183,9 @@ def google_auth():
     except Exception as e:
         return jsonify({"s":"err","m":f"Google dogrulama hatasi: {str(e)[:100]}"}), 500
 
-@app.route('/api/auth/send-pin', methods=['POST'])
-def send_pin():
-    """PIN kodu oluştur ve SMTP + Webhook ile gönder - Çok katmanlı"""
-    d = request.json or {}
-    email = d.get('email', '').lower().strip()
-    if not email:
-        return jsonify({"s":"err","m":"Email gerekli!"}), 400
-    if not re.match(r'^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$', email):
-        return jsonify({"s":"err","m":"Geçersiz email adresi!"}), 400
-
+def _send_pin_for_email(email):
+    """Internal helper: Generate and send PIN for an email address.
+    Returns dict with 'sent' (bool) and optionally 'dev_pin' for dev mode."""
     pin_code = str(random.randint(100000, 999999))
     expires = (datetime.now() + timedelta(minutes=10)).isoformat()
 
@@ -5154,7 +5198,7 @@ def send_pin():
     pin_sent = False
     send_method = ""
 
-    # YÖNTEM 1: SMTP Email
+    # METHOD 1: SMTP Email
     if SMTP_USER and SMTP_PASS:
         try:
             import smtplib
@@ -5162,20 +5206,19 @@ def send_pin():
             from email.mime.text import MIMEText
             html_body = f"""<html><body style="font-family:Arial;background:#0a0a0f;color:#fff;padding:20px">
   <div style="max-width:480px;margin:0 auto;background:#1a1a2e;border-radius:16px;padding:30px;border:1px solid #4f8ef7">
-    <h1 style="color:#4f8ef7;text-align:center">🤖 MINI AI</h1>
+    <h1 style="color:#4f8ef7;text-align:center">MINI AI</h1>
     <div style="background:#0f3460;border-radius:12px;padding:20px;text-align:center;margin:20px 0">
       <p style="color:#aaa;margin:0 0 8px">PIN Kodunuz</p>
       <div style="font-size:38px;font-weight:900;letter-spacing:8px;color:#4f8ef7">{pin_code}</div>
-      <p style="color:#aaa;font-size:12px;margin:10px 0 0">10 dakika geçerlidir</p>
+      <p style="color:#aaa;font-size:12px;margin:10px 0 0">10 dakika gecerlidir</p>
     </div>
-    <p style="color:#888;font-size:12px;text-align:center">Bu kodu kimseyle paylaşmayın.</p>
-    <p style="color:#555;font-size:11px;text-align:center">🌙 Ramazanınız Mübarek!</p>
+    <p style="color:#888;font-size:12px;text-align:center">Bu kodu kimseyle paylasmyin.</p>
   </div></body></html>"""
             msg_e = MIMEMultipart('alternative')
             msg_e['Subject'] = f"MINI AI - PIN: {pin_code}"
             msg_e['From'] = SMTP_FROM
             msg_e['To'] = email
-            msg_e.attach(MIMEText(f"PIN Kodunuz: {pin_code}\n10 dakika geçerlidir.", 'plain', 'utf-8'))
+            msg_e.attach(MIMEText(f"PIN Kodunuz: {pin_code}\n10 dakika gecerlidir.", 'plain', 'utf-8'))
             msg_e.attach(MIMEText(html_body, 'html', 'utf-8'))
             sv = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=10)
             sv.ehlo(); sv.starttls(); sv.login(SMTP_USER, SMTP_PASS)
@@ -5183,15 +5226,15 @@ def send_pin():
             sv.quit()
             pin_sent = True
             send_method = "smtp"
-            logger.info(f"PIN SMTP ile gönderildi: {email}")
+            logger.info(f"PIN SMTP ile gonderildi: {email}")
         except Exception as e:
-            logger.warning(f"SMTP hatası: {e}")
+            logger.warning(f"SMTP hatasi: {e}")
 
-    # YÖNTEM 2: Webhook fallback
+    # METHOD 2: Webhook fallback
     if not pin_sent and PIN_WEBHOOK_URL:
         for payload in [
             {"email":email,"pin":pin_code,"subject":"MINI AI - PIN Kodunuz",
-             "message":f"PIN: {pin_code} - 10 dakika geçerlidir"},
+             "message":f"PIN: {pin_code} - 10 dakika gecerlidir"},
             {"to":email,"code":pin_code,"type":"pin_verification"},
             {"recipient":email,"otp":pin_code,"expiry_minutes":10}
         ]:
@@ -5203,18 +5246,37 @@ def send_pin():
                     send_method = "webhook"
                     break
             except Exception as ex:
-                logger.debug(f"Webhook hatası: {ex}")
+                logger.debug(f"Webhook hatasi: {ex}")
 
     log_security('PIN_SENT' if pin_sent else 'PIN_FAIL',
-                 f'PIN {send_method}: {email}', request.remote_addr, email)
+                 f'PIN {send_method}: {email}', '0.0.0.0', email)
 
-    if pin_sent:
-        return jsonify({"s":"ok","m":f"✅ PIN kodu {email} adresine gönderildi! Spam klasörünü kontrol edin."})
-    
-    dev_mode = os.environ.get('DEV_MODE','false').lower() == 'true'
-    if dev_mode:
-        return jsonify({"s":"ok","m":f"PIN oluşturuldu (DEV MODE - gerçek emailde göremezsiniz): {pin_code}","dev_pin":pin_code})
-    return jsonify({"s":"warn","m":"📧 PIN oluşturuldu ama email gönderilemedi. .env dosyasına SMTP_USER ve SMTP_PASS ekleyin."})
+    result = {'sent': pin_sent, 'method': send_method}
+    if not pin_sent:
+        dev_mode = os.environ.get('DEV_MODE','false').lower() == 'true'
+        if dev_mode:
+            result['dev_pin'] = pin_code
+    return result
+
+
+@app.route('/api/auth/send-pin', methods=['POST'])
+def send_pin():
+    """PIN kodu olustur ve SMTP + Webhook ile gonder"""
+    d = request.json or {}
+    email = d.get('email', '').lower().strip()
+    if not email:
+        return jsonify({"s":"err","m":"Email gerekli!"}), 400
+    if not re.match(r'^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$', email):
+        return jsonify({"s":"err","m":"Gecersiz email adresi!"}), 400
+
+    result = _send_pin_for_email(email)
+
+    if result.get('sent'):
+        return jsonify({"s":"ok","m":f"PIN kodu {email} adresine gonderildi! Spam klasorunu kontrol edin."})
+
+    if result.get('dev_pin'):
+        return jsonify({"s":"ok","m":f"PIN olusturuldu (DEV MODE): {result['dev_pin']}","dev_pin":result['dev_pin']})
+    return jsonify({"s":"warn","m":"PIN olusturuldu ama email gonderilemedi. .env dosyasina SMTP_USER ve SMTP_PASS ekleyin."})
 
 @app.route('/api/auth/verify-pin', methods=['POST'])
 def verify_pin():
@@ -6459,27 +6521,8 @@ def export_data():
     return jsonify({"type":dtype,"count":len(result),"data":result})
 
 # === 13. SISTEM SAGLIGI ===
-@app.route('/api/health', methods=['GET'])
-def system_health():
-    checks = {"status":"healthy","checks":{}}
-    try:
-        c = sqlite3.connect(DB)
-        c.execute("SELECT 1").fetchone()
-        checks["checks"]["database"] = {"status":"up","response_time":"<1ms"}
-        db_size = os.path.getsize(DB) if os.path.exists(DB) else 0
-        checks["checks"]["db_size"] = f"{db_size/1024/1024:.2f} MB"
-        c.close()
-    except Exception:
-        checks["checks"]["database"] = {"status":"down"}
-        checks["status"] = "degraded"
-    checks["checks"]["api"] = {"status":"up"}
-    checks["checks"]["ai_engine"] = {"status":"up","model":"mini-pro-ultra-3"}
-    checks["checks"]["security"] = {"status":"active","systems":20}
-    checks["checks"]["enterprise_features"] = {"status":"active","count":15}
-    checks["server_time"] = datetime.now().isoformat()
-    checks["uptime_seconds"] = int(time.time())
-    checks["version"] = "v400"
-    return jsonify(checks)
+# Note: Primary /api/health endpoint is defined earlier (health_check function).
+# This duplicate has been removed to avoid route conflicts.
 
 # === 14. TOPLU ISLEM (BATCH OPS) - Admin ===
 @app.route('/api/admin/batch', methods=['POST'])
@@ -7328,9 +7371,36 @@ def api_highlight_regions():
 
 
 # 🖼️ POLLINATIONS GORSEL OLUSTURMA ENDPOINT
+# Per-user image generation rate limit: 7 photos per 2 days
+IMAGE_GEN_LIMIT = 7
+IMAGE_GEN_RESET_DAYS = 2
+
+def check_image_generation_limit(email):
+    """Check if user has exceeded image generation limit (7 photos per 2 days).
+    Returns (allowed: bool, remaining: int, reset_time: str or None)."""
+    if not email:
+        return False, 0, None
+    try:
+        c = sqlite3.connect(DB)
+        cutoff = (datetime.now() - timedelta(days=IMAGE_GEN_RESET_DAYS)).isoformat()
+        count_row = c.execute(
+            "SELECT COUNT(*) FROM image_generations WHERE email=? AND created_at > ?",
+            (email, cutoff)
+        ).fetchone()
+        count = count_row[0] if count_row else 0
+        c.close()
+        remaining = max(0, IMAGE_GEN_LIMIT - count)
+        if count >= IMAGE_GEN_LIMIT:
+            reset_time = (datetime.now() + timedelta(days=IMAGE_GEN_RESET_DAYS)).isoformat()
+            return False, 0, reset_time
+        return True, remaining, None
+    except Exception as e:
+        logger.debug(f"Image limit check error: {e}")
+        return True, IMAGE_GEN_LIMIT, None
+
 @app.route('/api/pollinations/generate', methods=['POST'])
 def api_pollinations_generate():
-    """Pollinations AI gorsel olustur 🖼️"""
+    """Pollinations AI gorsel olustur - per-user rate limit enforced"""
     d = request.json or {}
     prompt = d.get('prompt', '')
     email = d.get('email', '')
@@ -7338,18 +7408,33 @@ def api_pollinations_generate():
     width = d.get('width', 1024)
     height = d.get('height', 1024)
     seed = d.get('seed', None)
-    enhance = d.get('enhance', True)
+    enhance = d.get('enhance', False)
 
     if not prompt:
-        return jsonify({"s": "err", "m": "🎨 Prompt gerekli!"}), 400
+        return jsonify({"s": "err", "m": "Prompt gerekli!"}), 400
 
-    # Prompt'u Ingilizce'ye cevir
+    # Check API key availability
+    if not POLLINATIONS_API_KEY:
+        return jsonify({"s": "err", "m": "Sunucum cok isindi fotograf limitinizi astiniz."}), 429
+
+    # Check per-user rate limit (7 photos per 2 days)
+    if email:
+        allowed, remaining, reset_time = check_image_generation_limit(email)
+        if not allowed:
+            return jsonify({
+                "s": "err",
+                "m": "Sunucum cok isindi fotograf limitinizi astiniz.",
+                "limit": IMAGE_GEN_LIMIT,
+                "reset_days": IMAGE_GEN_RESET_DAYS
+            }), 429
+
+    # Translate prompt to English using DeepSeek V3.2
     translated = translate_en(prompt)
 
     result = pollinations_generate_image(translated or prompt, model, width, height, seed, enhance)
 
     if result.get('success'):
-        # History kaydet
+        # Save to history for rate limiting tracking
         if email:
             try:
                 c = sqlite3.connect(DB)
@@ -7358,6 +7443,10 @@ def api_pollinations_generate():
                 c.commit(); c.close()
             except Exception:
                 pass
+        # Include remaining count in response
+        if email:
+            _, remaining_after, _ = check_image_generation_limit(email)
+            result['remaining_generations'] = remaining_after
         return jsonify({"s": "ok", "data": result})
     return jsonify({"s": "err", "m": result.get('error', 'Gorsel olusturulamadi!')}), 500
 
